@@ -56,6 +56,7 @@ Lists are comma-separated; `./build/benchmark --help` prints this list.
 | `--warmup` | 3 | warm-up passes |
 | `--time-budget` | 2 | target timed seconds per configuration |
 | `--cpu-max-gflop` | no cap | skip CPU configurations above this many GFLOP per pass |
+| `--gpu-warmup` | 2 | seconds of GPU work before each GPU kernel's sweep (0 = off) |
 | `--out` | `results/benchmark.csv` | output CSV; `device_info.csv` is written next to it |
 
 ## Methodology
@@ -69,6 +70,9 @@ Lists are comma-separated; `./build/benchmark --help` prints this list.
   the budget is measured once (the probe). This keeps the full sweep, CPU included, to
   roughly one pass per configuration. Each row reports mean, minimum and standard
   deviation over its repeats, and the repeat count.
+- **GPU warm-up.** Before each GPU kernel's sweep the benchmark runs GEMMs for
+  `--gpu-warmup` seconds (not recorded), so the GPU has left its idle clock. Without it the
+  first GPU configurations after the CPU sweep ran up to 2.5× slower and were noisy.
 - **Inputs.** Synthetic: X ~ N(0, 1), W with He initialisation, b = 0, fixed seeds.
 - **Correctness.** `test_correctness` compares both GPU kernels against the CPU on several
   shapes, including dimensions that are not multiples of the tile size.
@@ -95,9 +99,20 @@ of the roofline.
 Nsight Compute profiles one GEMM launch per kernel, width and batch size (depth 1) and
 collects duration, DRAM bytes read/written, achieved and theoretical occupancy,
 shared-memory load wavefronts, executed FFMA instructions, SM/DRAM throughput as % of
-peak, and registers per thread. The ideal-traffic model above ignores caches and
-re-reads; the measured DRAM bytes show how far each kernel's real traffic is from it
+peak, registers per thread and the SM clock. When the installed `ncu` knows them it also
+collects shared-memory bank conflicts, LSU/FMA pipe and issue-slot utilisation, L1/L2
+throughput and the main warp-stall reasons. The ideal-traffic model above ignores caches
+and re-reads; the measured DRAM bytes show how far each kernel's real traffic is from it
 (`dram_over_ideal` in `ncu_summary.csv`).
+
+- **Clocks.** `ncu` locks the GPU to its base clock by default, which on a T4 makes kernels
+  about 2× slower than in the benchmark. The script profiles with `--clock-control none`
+  (`CLOCK_CONTROL=base` to change it); `analyze.py` scales the measured roofline's compute
+  roof to the SM clock recorded during profiling.
+- **FLOPs.** Measured GFLOP/s and arithmetic intensity use the useful FLOPs, 2·B·d². The
+  executed FFMA count also includes padding work (the tiled kernel always computes whole
+  16×16 tiles, so at B = 1 it executes 16× the useful FLOPs); the ratio is reported as
+  `executed_over_useful`.
 
 ### Analysis outputs (scripts/analyze.py)
 

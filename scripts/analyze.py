@@ -18,6 +18,14 @@ assuming time proportional to batch size x depth (true for the naive CPU GEMM,
 whose cost per sample and per layer does not depend on the batch). Such rows
 are marked cpu_time_source = extrapolated and drawn with hollow markers.
 
+Nsight Compute numbers: performance and measured arithmetic intensity use the
+useful FLOPs of the layer (2*B*d*d), not the executed FFMA count, which also
+counts work on padding rows/columns (the tiled kernel always computes whole
+16x16 tiles, so at B=1 it executes 16x the useful FLOPs). The ratio is reported
+separately as executed_over_useful. The measured roofline's compute roof is
+scaled to the SM clock ncu recorded, so a run with locked (base) clocks is drawn
+against the roof it could actually reach.
+
 Usage: python scripts/analyze.py [--results results] [--depth 4] [--batch 1024]
 """
 import argparse
@@ -194,15 +202,19 @@ def load_ncu(ncu_dir, peak_bw_gbs):
         dur_s = g("gpu__time_duration.sum", np.nan) * 1e-9
         dram = g("dram__bytes_read.sum", np.nan) + g("dram__bytes_write.sum", np.nan)
         ffma = g("smsp__sass_thread_inst_executed_op_ffma_pred_on.sum", np.nan)
-        flops = 2.0 * ffma if ffma == ffma and ffma > 0 else 2.0 * B * d * d
+        useful = 2.0 * B * d * d
+        executed = 2.0 * ffma if ffma == ffma and ffma > 0 else np.nan
         ideal = 4.0 * (B * d + d * d + d + B * d)
         rows.append({
             "kernel": kernel, "width": d, "batch_size": B,
             "duration_us": dur_s * 1e6,
+            "sm_clock_mhz": g("sm__cycles_elapsed.avg.per_second", np.nan) / 1e6,
             "dram_bytes": dram, "ideal_bytes": ideal, "dram_over_ideal": dram / ideal,
-            "flops_executed": flops,
-            "gflops": flops / dur_s / 1e9,
-            "arithmetic_intensity_dram": flops / dram,
+            "flops_useful": useful,
+            "flops_executed": executed,
+            "executed_over_useful": executed / useful,
+            "gflops": useful / dur_s / 1e9,
+            "arithmetic_intensity_dram": useful / dram,
             "dram_bandwidth_gbs": dram / dur_s / 1e9,
             "dram_pct_of_peak": g("dram__throughput.avg.pct_of_peak_sustained_elapsed", np.nan),
             "sm_pct_of_peak": g("sm__throughput.avg.pct_of_peak_sustained_elapsed", np.nan),
@@ -211,10 +223,23 @@ def load_ncu(ncu_dir, peak_bw_gbs):
             "shared_ld_wavefronts": g("l1tex__data_pipe_lsu_wavefronts_mem_shared_op_ld.sum", np.nan),
             "static_smem_bytes": g("launch__shared_mem_per_block_static", np.nan),
             "registers_per_thread": g("launch__registers_per_thread", np.nan),
+            # optional metrics (NaN when the profiler run did not collect them)
+            "shared_ld_bank_conflicts": g("l1tex__data_bank_conflicts_pipe_lsu_mem_shared_op_ld.sum", np.nan),
+            "shared_ld_instructions": g("smsp__inst_executed_op_shared_ld.sum", np.nan),
+            "lsu_pipe_pct": g("sm__inst_executed_pipe_lsu.avg.pct_of_peak_sustained_active", np.nan),
+            "fma_pipe_pct": g("sm__pipe_fma_cycles_active.avg.pct_of_peak_sustained_active", np.nan),
+            "issue_active_pct": g("smsp__issue_active.avg.pct_of_peak_sustained_active", np.nan),
+            "l1tex_pct_of_peak": g("l1tex__throughput.avg.pct_of_peak_sustained_active", np.nan),
+            "l2_pct_of_peak": g("lts__throughput.avg.pct_of_peak_sustained_elapsed", np.nan),
+            "stall_mio_throttle": g("smsp__average_warps_issue_stalled_mio_throttle_per_issue_active.ratio", np.nan),
+            "stall_short_scoreboard": g("smsp__average_warps_issue_stalled_short_scoreboard_per_issue_active.ratio", np.nan),
+            "stall_long_scoreboard": g("smsp__average_warps_issue_stalled_long_scoreboard_per_issue_active.ratio", np.nan),
+            "stall_lg_throttle": g("smsp__average_warps_issue_stalled_lg_throttle_per_issue_active.ratio", np.nan),
         })
     if not rows:
         return None
     out = pd.DataFrame(rows).sort_values(["width", "batch_size", "kernel"]).reset_index(drop=True)
+    out = out.dropna(axis=1, how="all")   # drop optional metrics that were not collected
     if peak_bw_gbs:
         out["dram_bandwidth_pct_of_spec"] = 100.0 * out.dram_bandwidth_gbs / peak_bw_gbs
     return out
@@ -348,9 +373,11 @@ def roofline_legends(ax, kernels, widths):
     ax.legend(handles=w_handles, loc="lower right", title="width", title_fontsize=9)
 
 
-def fig_roofline(points, x_col, y_col, device, title, out, size_by_batch=True):
-    """points: DataFrame with kernel, width, batch_size, x_col, y_col."""
-    bw, peak = device.get("peak_memory_bandwidth_gbs"), device.get("peak_fp32_gflops")
+def fig_roofline(points, x_col, y_col, device, title, out, size_by_batch=True, peak_gflops=None):
+    """points: DataFrame with kernel, width, batch_size, x_col, y_col.
+    peak_gflops overrides the device's compute roof (e.g. scaled to a measured clock)."""
+    bw = device.get("peak_memory_bandwidth_gbs")
+    peak = peak_gflops if peak_gflops else device.get("peak_fp32_gflops")
     fig, ax = plt.subplots(figsize=(7.2, 5.0))
     ax.set_xscale("log")
     ax.set_yscale("log")
@@ -433,12 +460,24 @@ def write_summary(path, df, sp, ncu, depth, device):
         lines += ["## Theoretical occupancy (occupancy API)", "", md_table(occ), ""]
 
     if ncu is not None:
-        cols = ["kernel", "width", "batch_size", "duration_us", "gflops", "dram_over_ideal",
-                "arithmetic_intensity_dram", "dram_bandwidth_gbs", "dram_pct_of_peak",
-                "sm_pct_of_peak", "achieved_occupancy_pct", "theoretical_occupancy_pct",
-                "shared_ld_wavefronts"]
+        cols = ["kernel", "width", "batch_size", "duration_us", "sm_clock_mhz", "gflops",
+                "executed_over_useful", "dram_over_ideal", "arithmetic_intensity_dram",
+                "dram_bandwidth_gbs", "dram_pct_of_peak", "sm_pct_of_peak",
+                "achieved_occupancy_pct", "theoretical_occupancy_pct"]
         lines += ["## Nsight Compute (one GEMM launch, depth 1)", "",
+                  "gflops and arithmetic_intensity_dram use useful FLOPs (2·B·d²); "
+                  "executed_over_useful = executed FFMA FLOPs / useful FLOPs (padding work).", "",
                   md_table(ncu[[c for c in cols if c in ncu.columns]]), ""]
+        cols = ["kernel", "width", "batch_size", "issue_active_pct", "fma_pipe_pct", "lsu_pipe_pct",
+                "l1tex_pct_of_peak", "l2_pct_of_peak", "shared_ld_wavefronts",
+                "shared_ld_bank_conflicts", "stall_mio_throttle", "stall_short_scoreboard",
+                "stall_long_scoreboard", "stall_lg_throttle"]
+        present = [c for c in cols if c in ncu.columns]
+        if len(present) > 3:
+            lines += ["## Nsight Compute: where the time goes", "",
+                      "Pipe/issue/cache columns are % of peak; stall columns are the average number "
+                      "of warps stalled for that reason per issued instruction (higher = bigger "
+                      "bottleneck).", "", md_table(ncu[present]), ""]
 
     with open(path, "w", encoding="utf-8") as f:
         f.write("\n".join(lines))
@@ -489,9 +528,16 @@ def main():
     ncu = load_ncu(os.path.join(args.results, "ncu"), device.get("peak_memory_bandwidth_gbs"))
     if ncu is not None:
         ncu.to_csv(os.path.join(args.results, "ncu_summary.csv"), index=False)
-        fig_roofline(ncu, "arithmetic_intensity_dram", "gflops", device,
-                     "Roofline, measured DRAM traffic (Nsight Compute, one layer)",
-                     os.path.join(fig_dir, "roofline_measured.png"))
+        peak, title = device.get("peak_fp32_gflops"), "Roofline, measured DRAM traffic (Nsight Compute, one layer)"
+        boost_khz = device.get("sm_clock_khz")
+        if "sm_clock_mhz" in ncu.columns and peak and boost_khz:
+            clock_mhz = float(ncu.sm_clock_mhz.median())
+            peak = peak * clock_mhz * 1e3 / boost_khz
+            title += f"\ncompute roof at the profiled SM clock, {clock_mhz:.0f} MHz (boost {boost_khz / 1e3:.0f} MHz)"
+            print(f"ncu SM clock: median {clock_mhz:.0f} MHz, range "
+                  f"{ncu.sm_clock_mhz.min():.0f}-{ncu.sm_clock_mhz.max():.0f} MHz")
+        fig_roofline(ncu, "arithmetic_intensity_dram", "gflops", device, title,
+                     os.path.join(fig_dir, "roofline_measured.png"), peak_gflops=peak)
         written.append("roofline_measured.png")
 
     write_summary(os.path.join(args.results, "summary.md"), df, sp, ncu, depth, device)

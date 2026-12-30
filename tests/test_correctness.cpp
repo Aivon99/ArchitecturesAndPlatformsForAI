@@ -57,6 +57,27 @@ bool check_shape(const std::vector<size_t>& widths, size_t B) {
         std::cerr << "} B=" << B << "\n";
         ok = false;
     }
+
+    // The benchmark times forward_prealloc (reused buffers, in-place ReLU), so
+    // it must give the same result as the allocating forward. Run it twice to
+    // check that reusing the buffers does not leak state between passes.
+    MLP* models[] = {&cpu_naive, &gpu_naive, &gpu_tiled};
+    const Tensor* references[] = {&y_cpu, &y_gpu_naive, &y_gpu_tiled};
+    for (int m = 0; m < 3; ++m) {
+        MLP& mlp = *models[m];
+        Tensor x = x_cpu;
+        if (device_for(mlp.kernel) == Device::CUDA) x = x_cpu.cuda();
+        mlp.reserve(B);
+        mlp.forward_prealloc(x);
+        const Tensor& y = mlp.forward_prealloc(x);
+        if (!allclose(y, *references[m], 0.f, 0.f)) {
+            std::cerr << "FAIL: forward_prealloc != forward for " << kernel_name(mlp.kernel)
+                      << ", widths={";
+            for (size_t w : widths) std::cerr << w << " ";
+            std::cerr << "} B=" << B << "\n";
+            ok = false;
+        }
+    }
     return ok;
 }
 

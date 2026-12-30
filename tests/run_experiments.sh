@@ -20,3 +20,10 @@ BENCH_BIN="$BUILD_DIR/benchmark"
 [ -x "$BENCH_BIN" ] || BENCH_BIN="$BUILD_DIR/Release/benchmark.exe"
 
 "$BENCH_BIN" --out "$OUT_CSV" "$@"
+
+# Tables and figures (needs python3 with pandas + matplotlib). Profiling with
+# Nsight Compute is a separate step: scripts/profile_kernels.sh, then re-run this.
+if command -v python3 >/dev/null 2>&1; then
+    python3 "$ROOT_DIR/scripts/analyze.py" --results "$(dirname "$OUT_CSV")" \
+        || echo "warning: analysis failed (missing pandas/matplotlib?)" >&2
+fi

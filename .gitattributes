@@ -1,0 +1,3 @@
+# Shell scripts must keep LF endings, or bash fails on Linux/WSL/Colab
+# ("command not found" from the trailing \r) after a Windows checkout.
+*.sh text eol=lf

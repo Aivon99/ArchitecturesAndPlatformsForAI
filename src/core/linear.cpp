@@ -16,12 +16,14 @@ Linear::Linear(size_t in_dim_, size_t out_dim_, Kernel kernel_)
 
 Tensor Linear::forward(const Tensor& x) {
     Tensor y = Tensor::zeros({x.rows(), out_dim}, x.device);
+    forward_into(x, y);
+    return y;
+}
 
+void Linear::forward_into(const Tensor& x, Tensor& y) {
     switch (kernel) {
         case Kernel::CPU_NAIVE: Backend::CPU::gemm(x, W, b, y);       break;
         case Kernel::GPU_NAIVE: Backend::GPUNaive::gemm(x, W, b, y);  break;
         case Kernel::GPU_TILED: Backend::GPUTiled::gemm(x, W, b, y);  break;
     }
-
-    return y;
 }

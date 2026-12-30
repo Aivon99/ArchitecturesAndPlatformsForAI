@@ -11,6 +11,10 @@
 // repeats is cut so the configuration fits the budget. A pass that alone
 // exceeds the budget is measured once (the probe itself). This keeps the
 // full CPU sweep at roughly one pass over every configuration.
+//
+// Before each GPU kernel's sweep the GPU is kept busy for --gpu-warmup seconds
+// so it reaches its boost clock; otherwise the first configurations after an
+// idle period (such as the CPU sweep) run partly at idle clocks.
 
 #include "core/mlp.h"
 #include "core/kernel.h"
@@ -39,6 +43,7 @@ struct Args {
     int    warmup        = 3;     // warm-up passes (skipped when one pass exceeds the budget)
     double time_budget_s = 2.0;   // target timed seconds per configuration
     double cpu_max_gflop = 0.0;   // skip CPU configs above this many GFLOP per pass (0 = no cap)
+    double gpu_warmup_s  = 2.0;   // seconds of GPU work before each GPU kernel's sweep
     std::string out_path = "results/benchmark.csv";
 };
 
@@ -77,6 +82,8 @@ void print_usage() {
         "  --warmup N           warm-up passes (default: 3)\n"
         "  --time-budget S      target timed seconds per configuration (default: 2)\n"
         "  --cpu-max-gflop G    skip CPU configurations above G GFLOP per pass (default: no cap)\n"
+        "  --gpu-warmup S       seconds of GPU work before each GPU kernel's sweep, so the\n"
+        "                       GPU is at its boost clock (default: 2; 0 = off)\n"
         "  --out PATH           output CSV (default: results/benchmark.csv);\n"
         "                       device_info.csv is written next to it\n";
 }
@@ -109,6 +116,8 @@ Args parse_args(int argc, char** argv) {
             args.time_budget_s = std::stod(next());
         } else if (flag == "--cpu-max-gflop") {
             args.cpu_max_gflop = std::stod(next());
+        } else if (flag == "--gpu-warmup") {
+            args.gpu_warmup_s = std::max(0.0, std::stod(next()));
         } else if (flag == "--out") {
             args.out_path = next();
         } else if (flag == "--max-batch") {
@@ -213,6 +222,19 @@ void cuda_ok(cudaError_t err, const char* ctx) {
         throw std::runtime_error(std::string(ctx) + ": " + cudaGetErrorString(err));
 }
 
+// Runs forward passes of one d x d layer for `seconds`, so the GPU leaves its
+// idle clock before anything is timed. Not recorded.
+void warm_up_gpu(Kernel kernel, size_t width, size_t B, double seconds) {
+    MLP mlp(std::vector<size_t>{width, width}, kernel);
+    mlp.reserve(B);
+    Tensor x = Tensor::randn({B, width}, 0.f, 1.f, /*seed=*/7, device_for(kernel));
+    const auto t0 = std::chrono::steady_clock::now();
+    do {
+        mlp.forward_prealloc(x);
+        cuda_ok(cudaDeviceSynchronize(), "GPU warm-up");
+    } while (std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count() < seconds);
+}
+
 // Times one forward pass, in milliseconds.
 double time_one_ms(MLP& mlp, const Tensor& x, bool on_gpu,
                    cudaEvent_t start, cudaEvent_t stop) {
@@ -299,6 +321,15 @@ int main(int argc, char** argv) {
     try {
         for (Kernel kernel : args.kernels) {
             const bool on_gpu = device_for(kernel) == Device::CUDA;
+
+            if (on_gpu && args.gpu_warmup_s > 0 && !args.batch_sizes.empty()) {
+                const size_t w = *std::max_element(args.widths.begin(), args.widths.end());
+                const size_t b = std::min<size_t>(
+                    1024, *std::max_element(args.batch_sizes.begin(), args.batch_sizes.end()));
+                std::cout << "warming up the GPU with " << kernel_name(kernel) << " for "
+                          << args.gpu_warmup_s << " s\n";
+                warm_up_gpu(kernel, w, b, args.gpu_warmup_s);
+            }
 
             for (size_t width : args.widths) {
                 KernelLaunchInfo launch_info = occupancy_for(
